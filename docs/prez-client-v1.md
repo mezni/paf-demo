@@ -1,29 +1,3 @@
-marp: true
-theme: default
-paginate: true
-size: 16:9
-backgroundColor: #fafafa
-paginate: true
-headingDivider: 2
-style: |
-  /* Marp presentation custom styles */
-  .title {
-    color: #2d3748;
-    font-weight: 300;
-    letter-spacing: 0.1em;
-  }
-  .section {
-    color: #4a5568;
-    margin-bottom: 2rem;
-  }
-  .footer {
-    text-align: center;
-    font-size: 0.8rem;
-    color: #718096;
-    margin-top: 3rem;
-  }
-marp-state: empty
----
 # Plateforme Agentique Fédérée
 ### Démonstrateur multi-utilisateurs (Docker)
 
