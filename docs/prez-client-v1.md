@@ -1,15 +1,43 @@
 marp: true
 theme: default
 paginate: true
+size: 16:9
+backgroundColor: #fafafa
+paginate: true
+headingDivider: 2
+style: |
+  /* Marp presentation custom styles */
+  .title {
+    color: #2d3748;
+    font-weight: 300;
+    letter-spacing: 0.1em;
+  }
+  .section {
+    color: #4a5568;
+    margin-bottom: 2rem;
+  }
+  .footer {
+    text-align: center;
+    font-size: 0.8rem;
+    color: #718096;
+    margin-top: 3rem;
+  }
+marp-state: empty
 ---
-
 # Plateforme Agentique Fédérée
 ### Démonstrateur multi-utilisateurs (Docker)
 
 **Objectif :** Passer d'un simple chatbot à une plateforme gouvernée où plusieurs équipes utilisent des agents spécialisés, isolés et interopérables.
 
----
+<style>
+.sectionTitle {
+  color: #2b6cb0;
+  border-bottom: 2px solid #2b6cb0;
+  padding-bottom: 0.5rem;
+}
+</style>
 
+---
 ## 1. Le problème que nous résolvons
 
 Aujourd'hui, les usages IA isolés atteignent vite leurs limites en entreprise :
@@ -19,8 +47,11 @@ Aujourd'hui, les usages IA isolés atteignent vite leurs limites en entreprise :
 * **Risques de sécurité et de fuite** : pas d'isolation claire entre utilisateurs ou départements.
 * **Silos techniques** : difficile de faire collaborer des agents développés avec des outils différents.
 
----
+:::note Thématiques
+Cette section pose les fondations pour repenser l'expérience IA en entreprise.
+:::
 
+---
 ## 2. Notre réponse : la plateforme fédérée
 
 Une séparation stricte entre **ceux qui conçoivent** et **ceux qui utilisent** :
@@ -32,8 +63,11 @@ Une séparation stricte entre **ceux qui conçoivent** et **ceux qui utilisent**
 * **Fédération**  
   Chaque agent est indépendant et expose un contrat standard (`/manifest`, `/invoke`).
 
----
+:::note Architecture en deux plans
+La clarté du séparation Design/Exécution permet une gouvernance efficace tout en restant flexible.
+:::
 
+---
 ## 3. Cas d'usage de la démo
 
 ### Migration d'une application Todo (`HTML` → `FastAPI + Jinja2`)
@@ -43,7 +77,6 @@ Une séparation stricte entre **ceux qui conçoivent** et **ceux qui utilisent**
 * **Résultat :** chaque session obtient son propre **espace de travail isolé** avec le code généré, un rapport qualité et une trace complète d'exécution.
 
 ---
-
 ## 4. Architecture fonctionnelle
 
 ```mermaid
@@ -74,8 +107,13 @@ flowchart TB
     DEV --> WS
     QA -.-> WS
     GW <--> DB
----
+```
 
+:::note Flux de conception vers exécution
+Le Gateway est le pont entre la conception administrative et l'exécution utilisateur, assurant routage et respect des quotas.
+:::
+
+---
 ## 5. Rôle des composants
 
 | Composant | Responsabilité | Isolation / Sécurité |
@@ -86,7 +124,6 @@ flowchart TB
 | qa-reviewer | Vérifie la syntaxe, les routes et les risques (ex. XSS) | Accès en lecture seule |
 
 ---
-
 ## 6. Runtime : où tournent les agents ?
 
 **Demo V1 (Docker Compose)** : chaque agent s'exécute dans son propre conteneur isolé avec limites CPU/RAM, timeouts et réseau interne dédié.
@@ -96,7 +133,6 @@ Agnostique au framework : un agent peut utiliser LangGraph, un autre du FastAPI 
 Code généré sécurisé : le conteneur d'agent écrit les fichiers, mais n'exécute jamais le code produit par l'utilisateur dans son propre environnement.
 
 ---
-
 ## 7. Déroulement de la démonstration (en direct)
 
 Authentification : Alice (equipe-a) et Bob (equipe-b) ouvrent chacun leur session de chat.
@@ -111,19 +147,21 @@ Preuves affichées :
 - Validation possible avant livraison (ou export de diff).
 
 ---
-
 ## 8. Feuille de route
 
 | Phase | Description |
 |-------|-------------|
 | **Phase 1 — POC Docker (actuelle)** | Gateway + Chat SSE + Catalogue Admin + dev-migrator + qa-reviewer sur un seul hôte. |
 | **Phase 2 — Fédération multi-domaines** | Déploiement d'agents sur des hôtes/organisations distincts (mTLS, politiques inter-domaines). |
-| **Phase 3 — Production** | Kubernetes, runners éphémères pour exécuter les tests (pytest), observabilité avancée et gestion des coûts par tenant. |
+| **Phase 3 — Production** | Kubernetes, runners éphémères pour exécuter les tests (pytest), observabilité avancée et gestion des coûts par tenant.
 
 ---
-
 ## 9. Prochaines étapes
 
 - Valider le scénario de démo (todo-html → FastAPI + HTML).
 - Confirmer les contraintes d'hébergement et d'authentification cible (jeton démo vs OIDC/Keycloak).
 - Déployer le docker-compose V1 pour une première revue interactive.
+
+<style>
+footer: "Plateforme Agentique Fédérée • Démonstrateur Docker • 2026"
+</style>
