@@ -88,6 +88,54 @@ Le Gateway est le pont entre la conception administrative et l'exécution utilis
 :::
 
 ---
+## 4. Vue d'ensemble applicative
+
+```mermaid
+flowchart TB
+    subgraph Client["Couche Présentation (Multi-utilisateurs)"]
+        ADM_UI["Console Admin\n(Design / Catalogue)"]
+        CHAT_UI["UI Chat Temps Réel\n(Alice / Bob — SSE/WS)"]
+    end
+
+    subgraph AppCore["Couche Applicative (Gateway / Orchestrateur)"]
+        AUTH["Auth & Identity Middleware\n(JWT/Token -> tenant_id, user_id)"]
+        CHAT_API["Chat & Session Service\n(historique, HITL, idempotence)"]
+        ORCH["Orchestrateur léger\n(chaînage, max_hops, timeouts)"]
+        CAT_API["Catalog / Registry Service\n(versions, scopes, ACL)"]
+    end
+
+    subgraph AgentsApp["Couche Agents Fédérés (Conteneurs stateless)"]
+        DEV["dev-agent\n(/manifest, /invoke)\nHTML -> FastAPI/Jinja2"]
+        QA["qa-agent\n(/manifest, /invoke)\nLecture seule, AST, XSS"]
+        PKG["packager-agent (opt.)\n(diff / archive par session)"]
+    end
+
+    subgraph DataApp["Couche Données & Isolation"]
+        PG[("PostgreSQL\n(catalog, sessions, audit)")]
+        RD[("Redis\n(rate limit, locks, SSE bus)")]
+        WS[("Workspaces\n/workspaces/tenant/session")]
+    end
+
+    ADM_UI --> CAT_API
+    CHAT_UI --> AUTH --> CHAT_API --> ORCH
+    ORCH -.->|"Lit config figée"| CAT_API
+    ORCH -->|"POST /invoke"| DEV
+    ORCH -->|"POST /invoke (RO)"| QA
+    ORCH -.->|"Optionnel"| PKG
+
+    DEV --> WS
+    QA -.-> WS
+    PKG -.-> WS
+
+    CHAT_API <--> PG
+    CAT_API <--> PG
+    ORCH <--> RD
+```
+
+*Note : cette vue en couches (layers) complète le diagramme d'architecture de section 4 en montrant la séparation logique entre l'interface utilisateur, la couche orchestratrice, les agents isolés et le stockage de données.*
+
+---
+
 ## 5. Rôle des composants
 
 | Composant | Responsabilité | Isolation / Sécurité |
