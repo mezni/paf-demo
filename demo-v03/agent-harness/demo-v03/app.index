@@ -1,0 +1,1345 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
+/**
+ * Agent Harness POC — Interactive Executive Demo Web Application
+ * Designed for CIO / DSI / RSSI live 7-minute client walkthroughs.
+ * Self-contained simulation of Control Plane RBAC, async 202 Accepted runs,
+ * SSE replay with Last-Event-ID, frozen RunSnapshot, read-only guardrails,
+ * anti-TOCTOU HITL SHA-256 revalidation, /traces audit (no raw CoT), and FinOps.
+ */
+
+const IDENTITIES = {
+  alice: {
+    id: "alice",
+    label: "Alice",
+    tenant_id: "equipe-a",
+    role: "user",
+    issuer: "demo-jwt-hs256 (server-derived)",
+    badgeColor: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+  },
+  bob: {
+    id: "bob",
+    label: "Bob",
+    tenant_id: "equipe-b",
+    role: "user",
+    issuer: "demo-jwt-hs256 (server-derived)",
+    badgeColor: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+  },
+  admin: {
+    id: "admin",
+    label: "Admin",
+    tenant_id: "platform",
+    role: "admin",
+    issuer: "demo-jwt-hs256 (server-derived)",
+    badgeColor: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  },
+};
+
+const INITIAL_CATALOG = {
+  "dev-agent": {
+    id: "dev-agent",
+    mode: "rw_sandbox",
+    engine: "langgraph",
+    version: "1.0.0",
+    active: true,
+    mount: "rw",
+  },
+  "qa-agent": {
+    id: "qa-agent",
+    mode: "read_only",
+    engine: "native-ast",
+    version: "1.0.0",
+    active: true,
+    mount: "ro",
+  },
+};
+
+function computeDigest(content) {
+  // Deterministic SHA-256-like 64-hex digest for browser-safe demo simulation
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + i * 17;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const seed = `${content.length}:${h1 >>> 0}:${h2 >>> 0}`;
+  let out = "";
+  for (let round = 0; round < 8; round += 1) {
+    let acc = (h1 ^ Math.imul(round + 1, 0x9e3779b9)) >>> 0;
+    acc = (acc ^ (h2 >>> (round % 13))) >>> 0;
+    out += acc.toString(16).padStart(8, "0");
+  }
+  return `${out.slice(0, 56)}${seed.replace(/[^0-9a-f]/gi, "").padEnd(8, "a").slice(0, 8)}`;
+}
+
+function makeId(prefix) {
+  return `${prefix}_${Math.random().toString(16).slice(2, 12)}`;
+}
+
+function nowIso() {
+  return new Date().toISOString().split("T")[1].slice(0, 8);
+}
+
+const DEFAULT_MAIN_PY = `from fastapi import FastAPI
+
+app = FastAPI(title="Todo Migrated")
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "migrated_from": "todo-html"}
+`;
+
+const DEFAULT_INDEX_HTML = `<!doctype html>
+<html>
+  <body><h1>Todo Migrated (Jinja2)</h1></body>
+</html>
+`;
+
+function createSeedRun(tenantId, actorId, sessionId, catalog, governance, simulateQaWrite) {
+  const runId = `run_${Math.random().toString(16).slice(2, 12)}`;
+  const correlationId = `corr_${Math.random().toString(16).slice(2, 14)}`;
+  const digest = computeDigest(DEFAULT_MAIN_PY);
+  const approvalId = `apr_${Math.random().toString(16).slice(2, 10)}`;
+  const now = Date.now();
+
+  const snapshot = {
+    run_id: runId,
+    correlation_id: correlationId,
+    tenant_id: tenantId,
+    session_id: sessionId,
+    workflow_id: "todo-migration@1.0.0",
+    engine_version: governance.engine_version,
+    agent_versions: {
+      "dev-agent": catalog["dev-agent"].version,
+      "qa-agent": catalog["qa-agent"].version,
+    },
+    max_hops: governance.max_hops,
+    status: "waiting_hitl",
+    created_at: nowIso(),
+  };
+
+  const events = [
+    {
+      seq: 1,
+      run_id: runId,
+      correlation_id: correlationId,
+      tenant_id: tenantId,
+      actor_user: actorId,
+      agent_id: "workflow-engine",
+      runtime_id: "worker-pool-1",
+      connector_id: "none",
+      step: "snapshot_locked",
+      verdict: "INFO",
+      reason_code: "SNAPSHOT_FROZEN",
+      timestamp: nowIso(),
+      payload: { engine_version: governance.engine_version, max_hops: governance.max_hops },
+    },
+    {
+      seq: 2,
+      run_id: runId,
+      correlation_id: correlationId,
+      tenant_id: tenantId,
+      actor_user: actorId,
+      agent_id: "dev-agent",
+      runtime_id: "worker-pool-1",
+      connector_id: "workspace-rw",
+      step: "dev_generate",
+      verdict: "ALLOW",
+      reason_code: "RW_SANDBOX_OK",
+      timestamp: nowIso(),
+      payload: { files_written: ["main.py", "templates/index.html"] },
+    },
+    {
+      seq: 3,
+      run_id: runId,
+      correlation_id: correlationId,
+      tenant_id: tenantId,
+      actor_user: actorId,
+      agent_id: "qa-agent",
+      runtime_id: "worker-pool-1",
+      connector_id: "workspace-ro",
+      step: "qa_guardrail_check",
+      verdict: simulateQaWrite ? "DENY" : "ALLOW",
+      reason_code: simulateQaWrite ? "TOOL_READ_ONLY_VIOLATION" : "AST_XSS_OK",
+      timestamp: nowIso(),
+      payload: { ast_ok: true, xss_checks: "passed", write_blocked: simulateQaWrite },
+    },
+    {
+      seq: 4,
+      run_id: runId,
+      correlation_id: correlationId,
+      tenant_id: tenantId,
+      actor_user: actorId,
+      agent_id: "hitl-pep",
+      runtime_id: "control-plane",
+      connector_id: "approval-gate",
+      step: "hitl_paused",
+      verdict: "REQUIRE_HITL",
+      reason_code: "ANTI_TOCTOU_DIGEST_REQUIRED",
+      timestamp: nowIso(),
+      payload: { approval_id: approvalId, target_digest_sha256: digest },
+    },
+  ];
+
+  const approval = {
+    approval_id: approvalId,
+    run_id: runId,
+    correlation_id: correlationId,
+    tenant_id: tenantId,
+    action: "export.zip",
+    target_path: `/workspaces/${tenantId}/${sessionId}/todo-html/main.py`,
+    baseline_content: DEFAULT_MAIN_PY,
+    current_content: DEFAULT_MAIN_PY,
+    index_html: DEFAULT_INDEX_HTML,
+    target_digest_sha256: digest,
+    expires_at_ms: now + 15 * 60 * 1000,
+    status: "pending",
+    tampered: false,
+    last_error: null,
+  };
+
+  const cost = {
+    run_id: runId,
+    correlation_id: correlationId,
+    tenant_id: tenantId,
+    agent_id: "workflow-total",
+    input_tokens: 1420,
+    output_tokens: 680,
+    retries: simulateQaWrite ? 1 : 0,
+    worker_ms: 940,
+    estimated_cost_usd: 0.0084,
+    reconciled_cost_usd: null,
+    reconciliation_status: "pending_reconciliation",
+    hard_stopped: false,
+  };
+
+  return { snapshot, events, approval, cost };
+}
+
+export default function App() {
+  const [lang, setLang] = useState("fr");
+  const [activeIdentityKey, setActiveIdentityKey] = useState("alice");
+  const identity = IDENTITIES[activeIdentityKey];
+
+  const [tab, setTab] = useState("chat");
+  const [drawerOpen, setDrawerOpen] = useState(true);
+
+  const [catalog, setCatalog] = useState(INITIAL_CATALOG);
+  const [governance, setGovernance] = useState({
+    max_hops: 3,
+    engine_version: "langgraph@0.3-adapter-v1",
+  });
+
+  const seedAlice = useMemo(
+    () => createSeedRun("equipe-a", "alice", "session-demo-1", INITIAL_CATALOG, { max_hops: 3, engine_version: "langgraph@0.3-adapter-v1" }, true),
+    []
+  );
+  const seedBob = useMemo(
+    () => createSeedRun("equipe-b", "bob", "session-bob-9", INITIAL_CATALOG, { max_hops: 3, engine_version: "langgraph@0.3-adapter-v1" }, false),
+    []
+  );
+
+  const [runs, setRuns] = useState([seedAlice.snapshot, seedBob.snapshot]);
+  const [eventsByRun, setEventsByRun] = useState({
+    [seedAlice.snapshot.run_id]: seedAlice.events,
+    [seedBob.snapshot.run_id]: seedBob.events,
+  });
+  const [approvals, setApprovals] = useState([seedAlice.approval, seedBob.approval]);
+  const [costs, setCosts] = useState([seedAlice.cost, seedBob.cost]);
+
+  const [selectedRunId, setSelectedRunId] = useState(seedAlice.snapshot.run_id);
+  const [sessionInput, setSessionInput] = useState("session-mig-02");
+  const [simulateQaWrite, setSimulateQaWrite] = useState(true);
+  const [idempotencyKey, setIdempotencyKey] = useState("idem-todo-001");
+  const [lastAccepted, setLastAccepted] = useState(null);
+
+  // SSE stream simulation & replay state
+  const [streamConnected, setStreamConnected] = useState(true);
+  const [lastEventId, setLastEventId] = useState(4);
+  const [replayBanner, setReplayBanner] = useState(null);
+  const timersRef = useRef([]);
+
+  // Admin 403 / status banners
+  const [banner, setBanner] = useState(null);
+
+  // Traces filter
+  const [correlationFilter, setCorrelationFilter] = useState("");
+
+  // Budget cap for FinOps hard-stop simulation
+  const [budgetCapUsd, setBudgetCapUsd] = useState(0.015);
+
+  // Acceptance criteria proof states
+  const [proofs, setProofs] = useState({
+    rbac_checked: false,
+    async_snapshot_checked: false,
+    guardrail_deny_checked: true,
+    hitl_toctou_checked: false,
+    traces_finops_checked: false,
+  });
+
+  const [nowTick, setNowTick] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      timersRef.current.forEach((id) => clearTimeout(id));
+    };
+  }, []);
+
+  const t = useMemo(() => {
+    if (lang === "en") {
+      return {
+        subtitle: "Executive POC Demo · Decoupled Control/Data Plane · Zero-Trust Governance",
+        tabs: { chat: "/chat", admin: "/admin", approvals: "/approvals", traces: "/traces" },
+        checklist: "5 Acceptance Criteria",
+        launch: "Launch todo-html Run (202 Accepted)",
+        tamper: "Simulate Artifact Tamper",
+        restore: "Restore Digest",
+        approve: "Approve & Revalidate",
+        reject: "Reject",
+      };
+    }
+    return {
+      subtitle: "Démo Exécutive POC · Control/Data Plane Découplés · Gouvernance Zero Trust",
+      tabs: { chat: "/chat", admin: "/admin", approvals: "/approvals", traces: "/traces" },
+      checklist: "5 Critères d’Acceptation",
+      launch: "Lancer Migration todo-html (202 Accepted)",
+      tamper: "Simuler Altération Artefact",
+      restore: "Restaurer Digest",
+      approve: "Approuver & Revalider",
+      reject: "Rejeter",
+    };
+  }, [lang]);
+
+  // Tenant-scoped views (server-derived tenant_id; admin sees all)
+  const visibleRuns = useMemo(
+    () => (identity.role === "admin" ? runs : runs.filter((r) => r.tenant_id === identity.tenant_id)),
+    [runs, identity]
+  );
+
+  const visibleApprovals = useMemo(
+    () => (identity.role === "admin" ? approvals : approvals.filter((a) => a.tenant_id === identity.tenant_id)),
+    [approvals, identity]
+  );
+
+  const visibleCosts = useMemo(
+    () => (identity.role === "admin" ? costs : costs.filter((c) => c.tenant_id === identity.tenant_id)),
+    [costs, identity]
+  );
+
+  const selectedRun = useMemo(
+    () => visibleRuns.find((r) => r.run_id === selectedRunId) || visibleRuns[0] || null,
+    [visibleRuns, selectedRunId]
+  );
+
+  const selectedEvents = useMemo(() => {
+    if (!selectedRun) return [];
+    const list = eventsByRun[selectedRun.run_id] || [];
+    return streamConnected ? list : list.filter((e) => e.seq <= lastEventId);
+  }, [eventsByRun, selectedRun, streamConnected, lastEventId]);
+
+  function appendEvent(runId, ev) {
+    setEventsByRun((prev) => {
+      const existing = prev[runId] || [];
+      return { ...prev, [runId]: [...existing, ev] };
+    });
+    if (streamConnected) {
+      setLastEventId(ev.seq);
+    }
+  }
+
+  function handleSwitchIdentity(key) {
+    setActiveIdentityKey(key);
+    const next = IDENTITIES[key];
+    setBanner({
+      type: "info",
+      code: "JWT_SERVER_DERIVED",
+      message: `Identity switched to ${next.label} (tenant_id=${next.tenant_id}, role=${next.role}).`,
+    });
+    if (key !== "admin") {
+      setProofs((p) => ({ ...p, rbac_checked: true }));
+    }
+  }
+
+  function handleOpenAdmin() {
+    setTab("admin");
+    if (identity.role !== "admin") {
+      setProofs((p) => ({ ...p, rbac_checked: true }));
+      setBanner({
+        type: "error",
+        code: "403 FORBIDDEN — RBAC_ADMIN_REQUIRED",
+        message: `Server rejected ${identity.label} (${identity.tenant_id}, role=${identity.role}) on /admin/catalog. Default Deny enforced.`,
+      });
+    } else {
+      setBanner({
+        type: "success",
+        code: "200 OK — ADMIN_CATALOG_GRANTED",
+        message: "Admin catalog unlocked. Edits apply to NEW runs only; in-flight RunSnapshots remain frozen.",
+      });
+    }
+  }
+
+  function handleLaunchRun() {
+    if (!catalog["dev-agent"].active) {
+      setBanner({
+        type: "error",
+        code: "409 AGENT_DISABLED",
+        message: "dev-agent is currently disabled in Admin catalog. Re-enable it to launch a migration.",
+      });
+      return;
+    }
+
+    const runId = makeId("run");
+    const correlationId = makeId("corr");
+    const approvalId = makeId("apr");
+    const digest = computeDigest(DEFAULT_MAIN_PY);
+
+    const snapshot = {
+      run_id: runId,
+      correlation_id: correlationId,
+      tenant_id: identity.tenant_id,
+      session_id: sessionInput.trim() || "session-1",
+      workflow_id: "todo-migration@1.0.0",
+      engine_version: governance.engine_version,
+      agent_versions: {
+        "dev-agent": catalog["dev-agent"].version,
+        "qa-agent": catalog["qa-agent"].version,
+      },
+      max_hops: governance.max_hops,
+      status: "queued",
+      created_at: nowIso(),
+    };
+
+    const acceptedPayload = {
+      http_status: 202,
+      run_id: runId,
+      correlation_id: correlationId,
+      idempotency_key: idempotencyKey || "none",
+      engine_version: snapshot.engine_version,
+      workspace: `/workspaces/${snapshot.tenant_id}/${snapshot.session_id}/todo-html`,
+    };
+
+    setLastAccepted(acceptedPayload);
+    setRuns((prev) => [snapshot, ...prev]);
+    setSelectedRunId(runId);
+    setEventsByRun((prev) => ({
+      ...prev,
+      [runId]: [
+        {
+          seq: 1,
+          run_id: runId,
+          correlation_id: correlationId,
+          tenant_id: snapshot.tenant_id,
+          actor_user: identity.id,
+          agent_id: "control-plane",
+          runtime_id: "api-gw",
+          connector_id: "rabbitmq",
+          step: "queued_202_accepted",
+          verdict: "INFO",
+          reason_code: "SNAPSHOT_FROZEN",
+          timestamp: nowIso(),
+          payload: { engine_version: snapshot.engine_version, max_hops: snapshot.max_hops },
+        },
+      ],
+    }));
+
+    const initialCost = {
+      run_id: runId,
+      correlation_id: correlationId,
+      tenant_id: snapshot.tenant_id,
+      agent_id: "workflow-total",
+      input_tokens: 420,
+      output_tokens: 180,
+      retries: 0,
+      worker_ms: 190,
+      estimated_cost_usd: 0.0029,
+      reconciled_cost_usd: null,
+      reconciliation_status: "pending_reconciliation",
+      hard_stopped: false,
+    };
+    setCosts((prev) => [initialCost, ...prev]);
+    setProofs((p) => ({ ...p, async_snapshot_checked: true }));
+    setBanner({
+      type: "success",
+      code: "202 ACCEPTED",
+      message: `Enqueued ${runId} (correlation_id=${correlationId}) with frozen snapshot ${snapshot.engine_version}.`,
+    });
+
+    // Step 2: dev-agent write
+    const t1 = setTimeout(() => {
+      setRuns((prev) => prev.map((r) => (r.run_id === runId ? { ...r, status: "running" } : r)));
+      appendEvent(runId, {
+        seq: 2,
+        run_id: runId,
+        correlation_id: correlationId,
+        tenant_id: snapshot.tenant_id,
+        actor_user: identity.id,
+        agent_id: "dev-agent",
+        runtime_id: "worker-pool-1",
+        connector_id: "workspace-rw",
+        step: "dev_generate",
+        verdict: "ALLOW",
+        reason_code: "RW_SANDBOX_OK",
+        timestamp: nowIso(),
+        payload: { files_written: ["main.py", "templates/index.html"] },
+      });
+    }, 650);
+
+    // Step 3: qa-agent read-only guardrail check
+    const t2 = setTimeout(() => {
+      const blocked = simulateQaWrite;
+      appendEvent(runId, {
+        seq: 3,
+        run_id: runId,
+        correlation_id: correlationId,
+        tenant_id: snapshot.tenant_id,
+        actor_user: identity.id,
+        agent_id: "qa-agent",
+        runtime_id: "worker-pool-1",
+        connector_id: "workspace-ro",
+        step: "qa_guardrail_check",
+        verdict: blocked ? "DENY" : "ALLOW",
+        reason_code: blocked ? "TOOL_READ_ONLY_VIOLATION" : "AST_XSS_OK",
+        timestamp: nowIso(),
+        payload: { ast_ok: true, xss_checks: "passed", write_blocked: blocked },
+      });
+      if (blocked) {
+        setProofs((p) => ({ ...p, guardrail_deny_checked: true }));
+      }
+    }, 1300);
+
+    // Step 4: pause waiting_hitl + FinOps estimate
+    const t3 = setTimeout(() => {
+      const newApproval = {
+        approval_id: approvalId,
+        run_id: runId,
+        correlation_id: correlationId,
+        tenant_id: snapshot.tenant_id,
+        action: "export.zip",
+        target_path: `${snapshot.workspace}/main.py`,
+        baseline_content: DEFAULT_MAIN_PY,
+        current_content: DEFAULT_MAIN_PY,
+        index_html: DEFAULT_INDEX_HTML,
+        target_digest_sha256: digest,
+        expires_at_ms: Date.now() + 15 * 60 * 1000,
+        status: "pending",
+        tampered: false,
+        last_error: null,
+      };
+      setApprovals((prev) => [newApproval, ...prev]);
+      setRuns((prev) => prev.map((r) => (r.run_id === runId ? { ...r, status: "waiting_hitl" } : r)));
+      appendEvent(runId, {
+        seq: 4,
+        run_id: runId,
+        correlation_id: correlationId,
+        tenant_id: snapshot.tenant_id,
+        actor_user: identity.id,
+        agent_id: "hitl-pep",
+        runtime_id: "control-plane",
+        connector_id: "approval-gate",
+        step: "hitl_paused",
+        verdict: "REQUIRE_HITL",
+        reason_code: "ANTI_TOCTOU_DIGEST_REQUIRED",
+        timestamp: nowIso(),
+        payload: { approval_id: approvalId, target_digest_sha256: digest },
+      });
+
+      setCosts((prev) =>
+        prev.map((c) => {
+          if (c.run_id !== runId) return c;
+          const nextCost = 0.0084 + (simulateQaWrite ? 0.0021 : 0);
+          const exceeded = nextCost > budgetCapUsd;
+          return {
+            ...c,
+            input_tokens: 1420,
+            output_tokens: 680,
+            retries: simulateQaWrite ? 1 : 0,
+            worker_ms: 940,
+            estimated_cost_usd: Number(nextCost.toFixed(4)),
+            hard_stopped: exceeded,
+          };
+        })
+      );
+    }, 1950);
+
+    timersRef.current.push(t1, t2, t3);
+  }
+
+  function handleReconnectReplay() {
+    setStreamConnected(true);
+    const total = selectedRun ? (eventsByRun[selectedRun.run_id] || []).length : 0;
+    const replayed = Math.max(0, total - lastEventId);
+    setLastEventId(total);
+    setReplayBanner(`SSE reconnected with Last-Event-ID=${lastEventId}; replayed ${replayed} missed trace event(s).`);
+  }
+
+  function handleSimulateTamper(approvalId) {
+    setApprovals((prev) =>
+      prev.map((a) =>
+        a.approval_id === approvalId
+          ? {
+              ...a,
+              tampered: true,
+              current_content: `${a.baseline_content}\n# TOCTOU_TAMPER_DETECTED_IN_WORKSPACE\n`,
+              last_error: null,
+            }
+          : a
+      )
+    );
+    setBanner({
+      type: "info",
+      code: "ARTIFACT_MUTATED",
+      message: `Simulated out-of-band modification on ${approvalId}. SHA-256 no longer matches baseline; try Approve to trigger 409.`,
+    });
+  }
+
+  function handleRestoreDigest(approvalId) {
+    setApprovals((prev) =>
+      prev.map((a) =>
+        a.approval_id === approvalId
+          ? { ...a, tampered: false, current_content: a.baseline_content, last_error: null }
+          : a
+      )
+    );
+    setBanner({
+      type: "success",
+      code: "DIGEST_RESTORED",
+      message: `Restored baseline artifact content for ${approvalId}. Digest matches target_digest_sha256.`,
+    });
+  }
+
+  function handleDecideApproval(approvalId, decision) {
+    const target = approvals.find((a) => a.approval_id === approvalId);
+    if (!target) return;
+
+    if (target.tenant_id !== identity.tenant_id && identity.role !== "admin") {
+      setBanner({
+        type: "error",
+        code: "403 FORBIDDEN — TENANT_MISMATCH",
+        message: `Cross-tenant approval blocked: ${identity.label} (${identity.tenant_id}) cannot decide ${target.tenant_id}.`,
+      });
+      return;
+    }
+
+    if (decision === "reject") {
+      setApprovals((prev) => prev.map((a) => (a.approval_id === approvalId ? { ...a, status: "rejected" } : a)));
+      setRuns((prev) => prev.map((r) => (r.run_id === target.run_id ? { ...r, status: "blocked" } : r)));
+      appendEvent(target.run_id, {
+        seq: (eventsByRun[target.run_id]?.length || 0) + 1,
+        run_id: target.run_id,
+        correlation_id: target.correlation_id,
+        tenant_id: target.tenant_id,
+        actor_user: identity.id,
+        agent_id: "hitl-pep",
+        runtime_id: "control-plane",
+        connector_id: "approval-gate",
+        step: "hitl_rejected",
+        verdict: "DENY",
+        reason_code: "OPERATOR_REJECTED_EXPORT",
+        timestamp: nowIso(),
+        payload: { approval_id: approvalId },
+      });
+      setBanner({ type: "info", code: "REJECTED", message: `Approval ${approvalId} rejected; export blocked.` });
+      return;
+    }
+
+    if (target.expires_at_ms <= Date.now()) {
+      setApprovals((prev) =>
+        prev.map((a) => (a.approval_id === approvalId ? { ...a, status: "expired", last_error: "409 APPROVAL_EXPIRED" } : a))
+      );
+      setBanner({ type: "error", code: "409 CONFLICT — APPROVAL_EXPIRED", message: "TTL expired before backend revalidation." });
+      return;
+    }
+
+    const actualDigest = computeDigest(target.current_content);
+    if (actualDigest !== target.target_digest_sha256) {
+      setProofs((p) => ({ ...p, hitl_toctou_checked: true }));
+      setApprovals((prev) =>
+        prev.map((a) =>
+          a.approval_id === approvalId ? { ...a, last_error: "409 DIGEST_MISMATCH_ANTI_TOCTOU" } : a
+        )
+      );
+      appendEvent(target.run_id, {
+        seq: (eventsByRun[target.run_id]?.length || 0) + 1,
+        run_id: target.run_id,
+        correlation_id: target.correlation_id,
+        tenant_id: target.tenant_id,
+        actor_user: identity.id,
+        agent_id: "hitl-pep",
+        runtime_id: "control-plane",
+        connector_id: "workspace-export",
+        step: "hitl_revalidation_failed",
+        verdict: "DENY",
+        reason_code: "DIGEST_MISMATCH_ANTI_TOCTOU",
+        timestamp: nowIso(),
+        payload: { expected: target.target_digest_sha256.slice(0, 16), actual: actualDigest.slice(0, 16) },
+      });
+      setBanner({
+        type: "error",
+        code: "409 CONFLICT — DIGEST_MISMATCH_ANTI_TOCTOU",
+        message: "Backend revalidation blocked export: file digest changed after HITL pause.",
+      });
+      return;
+    }
+
+    setApprovals((prev) =>
+      prev.map((a) => (a.approval_id === approvalId ? { ...a, status: "consumed", last_error: null } : a))
+    );
+    setRuns((prev) => prev.map((r) => (r.run_id === target.run_id ? { ...r, status: "completed" } : r)));
+    appendEvent(target.run_id, {
+      seq: (eventsByRun[target.run_id]?.length || 0) + 1,
+      run_id: target.run_id,
+      correlation_id: target.correlation_id,
+      tenant_id: target.tenant_id,
+      actor_user: identity.id,
+      agent_id: "hitl-pep",
+      runtime_id: "control-plane",
+      connector_id: "workspace-export",
+      step: "hitl_revalidated_export",
+      verdict: "ALLOW",
+      reason_code: "DIGEST_SHA256_VERIFIED",
+      timestamp: nowIso(),
+      payload: { approval_id: approvalId, digest_sha256: actualDigest },
+    });
+    setBanner({
+      type: "success",
+      code: "200 OK — APPROVAL_CONSUMED",
+      message: `SHA-256 verified for ${approvalId}. Run ${target.run_id} marked completed.`,
+    });
+  }
+
+  function handleSimulateHardStop(runId) {
+    setCosts((prev) =>
+      prev.map((c) => (c.run_id === runId ? { ...c, hard_stopped: true, estimated_cost_usd: Number((budgetCapUsd + 0.0012).toFixed(4)) } : c))
+    );
+    setRuns((prev) => prev.map((r) => (r.run_id === runId ? { ...r, status: "blocked" } : r)));
+    setProofs((p) => ({ ...p, traces_finops_checked: true }));
+    setBanner({
+      type: "error",
+      code: "FINOPS_HARD_STOP",
+      message: `Budget cap ($${budgetCapUsd.toFixed(4)}) exceeded during execution. Worker lease revoked immediately.`,
+    });
+  }
+
+  const filteredEvents = useMemo(() => {
+    const all = Object.values(eventsByRun).flat();
+    const scoped = identity.role === "admin" ? all : all.filter((e) => e.tenant_id === identity.tenant_id);
+    if (!correlationFilter.trim()) return scoped;
+    return scoped.filter((e) => e.correlation_id.toLowerCase().includes(correlationFilter.trim().toLowerCase()));
+  }, [eventsByRun, identity, correlationFilter]);
+
+  const completedProofCount = Object.values(proofs).filter(Boolean).length;
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+      {/* Top Identity Switcher & Executive Bar */}
+      <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-900/95 backdrop-blur">
+        <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="h-9 w-9 rounded-lg bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center font-mono text-sm font-bold text-indigo-300">
+              AH
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-base font-semibold tracking-tight">Agent Harness POC</h1>
+                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                  7-min Demo
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">{t.subtitle}</p>
+            </div>
+          </div>
+
+          {/* Identity Switcher */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center rounded-lg bg-slate-800 p-1 border border-slate-700">
+              {Object.entries(IDENTITIES).map(([key, idObj]) => {
+                const active = key === activeIdentityKey;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => handleSwitchIdentity(key)}
+                    className={`px-3 py-1.5 rounded-md text-xs font-medium transition ${
+                      active ? "bg-indigo-600 text-white shadow" : "text-slate-300 hover:bg-slate-700"
+                    }`}
+                  >
+                    {idObj.label} ({idObj.tenant_id})
+                  </button>
+                );
+              })}
+            </div>
+
+            <span className={`text-xs font-mono px-2.5 py-1.5 rounded-md border ${identity.badgeColor}`}>
+              tenant_id={identity.tenant_id} · role={identity.role}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => setLang((l) => (l === "fr" ? "en" : "fr"))}
+              className="px-2.5 py-1.5 rounded-md text-xs font-mono bg-slate-800 border border-slate-700 hover:bg-slate-700"
+            >
+              {lang.toUpperCase()}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDrawerOpen((o) => !o)}
+              className="px-3 py-1.5 rounded-md text-xs font-medium bg-slate-800 border border-slate-700 hover:bg-slate-700"
+            >
+              {t.checklist} ({completedProofCount}/5)
+            </button>
+          </div>
+        </div>
+
+        {/* Navigation Tabs */}
+        <nav className="max-w-7xl mx-auto px-4 flex items-center gap-1 border-t border-slate-800/80">
+          {[
+            { id: "chat", label: `${t.tabs.chat} — Migration` },
+            { id: "admin", label: `${t.tabs.admin} — Catalog & RBAC` },
+            { id: "approvals", label: `${t.tabs.approvals} — HITL SHA-256` },
+            { id: "traces", label: `${t.tabs.traces} — Audit & FinOps` },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => (item.id === "admin" ? handleOpenAdmin() : setTab(item.id))}
+              className={`px-4 py-2.5 text-xs font-mono border-b-2 transition ${
+                tab === item.id
+                  ? "border-indigo-400 text-indigo-300 bg-indigo-500/5"
+                  : "border-transparent text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+      </header>
+
+      {/* Status Banner */}
+      {banner && (
+        <div className="max-w-7xl w-full mx-auto px-4 pt-3">
+          <div
+            className={`rounded-lg border px-4 py-2.5 text-xs flex items-center justify-between gap-3 ${
+              banner.type === "error"
+                ? "bg-rose-950/70 border-rose-500/50 text-rose-200"
+                : banner.type === "success"
+                ? "bg-emerald-950/70 border-emerald-500/50 text-emerald-200"
+                : "bg-slate-900 border-slate-700 text-slate-200"
+            }`}
+          >
+            <div className="flex items-center gap-2 font-mono">
+              <span className="font-bold">{banner.code}</span>
+              <span className="text-slate-300 font-sans">{banner.message}</span>
+            </div>
+            <button type="button" onClick={() => setBanner(null)} className="text-slate-400 hover:text-white">
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content + Readiness Checklist Drawer */}
+      <div className="max-w-7xl w-full mx-auto px-4 py-5 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <main className={drawerOpen ? "lg:col-span-8 space-y-5" : "lg:col-span-12 space-y-5"}>
+          {tab === "chat" && (
+            <section className="space-y-4">
+              <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-semibold">todo-html → main.py + templates/index.html</h2>
+                    <p className="text-xs text-slate-400">
+                      Async Control Plane dispatch (202 Accepted) · Frozen RunSnapshot · SSE replay
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs font-mono">
+                    <span className="px-2 py-1 rounded bg-slate-800 border border-slate-700">
+                      snapshot: {governance.engine_version}
+                    </span>
+                    <span className="px-2 py-1 rounded bg-slate-800 border border-slate-700">
+                      max_hops: {governance.max_hops}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="text-xs space-y-1">
+                    <span className="text-slate-400">Session ID</span>
+                    <input
+                      value={sessionInput}
+                      onChange={(e) => setSessionInput(e.target.value)}
+                      className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs font-mono"
+                    />
+                  </label>
+                  <label className="text-xs space-y-1">
+                    <span className="text-slate-400">Idempotency-Key</span>
+                    <input
+                      value={idempotencyKey}
+                      onChange={(e) => setIdempotencyKey(e.target.value)}
+                      className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs font-mono"
+                    />
+                  </label>
+                  <label className="flex items-end pb-1">
+                    <span className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={simulateQaWrite}
+                        onChange={(e) => setSimulateQaWrite(e.target.checked)}
+                        className="rounded border-slate-600"
+                      />
+                      Simulate qa-agent write (DENY)
+                    </span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleLaunchRun}
+                    className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white"
+                  >
+                    {t.launch}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStreamConnected((c) => !c)}
+                    className="px-3 py-2 rounded-lg bg-slate-800 border border-slate-700 hover:bg-slate-700 text-xs font-mono"
+                  >
+                    {streamConnected ? "Drop SSE Connection" : "SSE Disconnected"}
+                  </button>
+                  {!streamConnected && (
+                    <button
+                      type="button"
+                      onClick={handleReconnectReplay}
+                      className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white"
+                    >
+                      Reconnect & Replay (Last-Event-ID={lastEventId})
+                    </button>
+                  )}
+                </div>
+
+                {replayBanner && (
+                  <div className="text-xs font-mono text-emerald-300 bg-emerald-950/50 border border-emerald-500/30 rounded-lg px-3 py-2">
+                    {replayBanner}
+                  </div>
+                )}
+
+                {lastAccepted && (
+                  <pre className="text-[11px] font-mono bg-slate-950 border border-slate-800 rounded-lg p-3 overflow-x-auto text-indigo-200">
+                    {JSON.stringify(lastAccepted, null, 2)}
+                  </pre>
+                )}
+              </div>
+
+              {/* Runs & Live Feed */}
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                <div className="md:col-span-5 rounded-xl border border-slate-800 bg-slate-900/80 p-3 space-y-2">
+                  <div className="text-xs font-semibold text-slate-300">
+                    Tenant Runs ({visibleRuns.length})
+                  </div>
+                  {visibleRuns.map((r) => (
+                    <button
+                      key={r.run_id}
+                      type="button"
+                      onClick={() => setSelectedRunId(r.run_id)}
+                      className={`w-full text-left rounded-lg border p-2.5 text-xs transition ${
+                        selectedRun?.run_id === r.run_id
+                          ? "border-indigo-500 bg-indigo-500/10"
+                          : "border-slate-800 bg-slate-950/60 hover:border-slate-700"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between font-mono">
+                        <span className="font-semibold">{r.run_id}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200">{r.status}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 font-mono mt-1">
+                        {r.tenant_id} · {r.engine_version}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="md:col-span-7 rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-3">
+                  {selectedRun ? (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                        <div className="text-xs font-mono">
+                          <div className="text-slate-200 font-semibold">{selectedRun.correlation_id}</div>
+                          <div className="text-slate-400">
+                            /workspaces/{selectedRun.tenant_id}/{selectedRun.session_id}/todo-html
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-800 border border-slate-700">
+                          {streamConnected ? "SSE: LIVE" : "SSE: DROPPED"}
+                        </span>
+                      </div>
+
+                      <div className="space-y-2">
+                        {selectedEvents.map((ev) => (
+                          <div
+                            key={`${ev.run_id}-${ev.seq}`}
+                            className="rounded-lg border border-slate-800 bg-slate-950/80 p-2.5 text-xs flex items-start justify-between gap-2"
+                          >
+                            <div>
+                              <div className="font-mono flex items-center gap-2">
+                                <span className="text-slate-500">#{ev.seq}</span>
+                                <span className="font-semibold text-slate-100">{ev.step}</span>
+                                <span className="text-slate-400">({ev.agent_id})</span>
+                              </div>
+                              <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                                {ev.reason_code} · {ev.timestamp}
+                              </div>
+                            </div>
+                            <span
+                              className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
+                                ev.verdict === "DENY"
+                                  ? "bg-rose-950 text-rose-300 border-rose-500/40"
+                                  : ev.verdict === "REQUIRE_HITL"
+                                  ? "bg-amber-950 text-amber-300 border-amber-500/40"
+                                  : "bg-emerald-950 text-emerald-300 border-emerald-500/40"
+                              }`}
+                            >
+                              {ev.verdict}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <p className="text-xs text-slate-400">No runs for this tenant.</p>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {tab === "admin" && (
+            <section className="rounded-xl border border-slate-800 bg-slate-900/80 p-5 space-y-4">
+              {identity.role !== "admin" ? (
+                <div className="rounded-xl border border-rose-500/40 bg-rose-950/40 p-6 space-y-2">
+                  <div className="text-sm font-mono font-bold text-rose-300">403 FORBIDDEN — RBAC_ADMIN_REQUIRED</div>
+                  <p className="text-xs text-rose-100/90">
+                    Current token belongs to <strong>{identity.label}</strong> (<code>tenant_id={identity.tenant_id}</code>,{" "}
+                    <code>role={identity.role}</code>). Switch to <strong>Admin</strong> in the top bar to manage the agent
+                    catalog and governance snapshot defaults.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-semibold">Agent Catalog & Governance Snapshot Config</h2>
+                      <p className="text-xs text-slate-400">
+                        Updates apply only to newly launched runs; active RunSnapshots remain frozen.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {Object.values(catalog).map((ag) => (
+                      <div key={ag.id} className="rounded-lg border border-slate-800 bg-slate-950 p-4 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono text-sm font-semibold">{ag.id}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCatalog((prev) => ({
+                                ...prev,
+                                [ag.id]: { ...prev[ag.id], active: !prev[ag.id].active },
+                              }))
+                            }
+                            className={`px-2.5 py-1 rounded text-xs font-mono border ${
+                              ag.active
+                                ? "bg-emerald-950 text-emerald-300 border-emerald-500/40"
+                                : "bg-slate-800 text-slate-400 border-slate-700"
+                            }`}
+                          >
+                            {ag.active ? "ACTIVE" : "DISABLED"}
+                          </button>
+                        </div>
+                        <div className="text-xs font-mono text-slate-400">
+                          mode={ag.mode} · mount={ag.mount} · engine={ag.engine}@{ag.version}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
+                    <label className="text-xs space-y-1">
+                      <span className="text-slate-400">max_hops (delegation cap)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={8}
+                        value={governance.max_hops}
+                        onChange={(e) => setGovernance((g) => ({ ...g, max_hops: Number(e.target.value) || 1 }))}
+                        className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono"
+                      />
+                    </label>
+                    <label className="text-xs space-y-1">
+                      <span className="text-slate-400">engine_version (for new runs)</span>
+                      <select
+                        value={governance.engine_version}
+                        onChange={(e) => setGovernance((g) => ({ ...g, engine_version: e.target.value }))}
+                        className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 font-mono"
+                      >
+                        <option value="langgraph@0.3-adapter-v1">langgraph@0.3-adapter-v1</option>
+                        <option value="langgraph@0.4-adapter-v2-canary">langgraph@0.4-adapter-v2-canary</option>
+                        <option value="ms-agent-framework@1.0-preview">ms-agent-framework@1.0-preview</option>
+                      </select>
+                    </label>
+                  </div>
+                </>
+              )}
+            </section>
+          )}
+
+          {tab === "approvals" && (
+            <section className="space-y-4">
+              {visibleApprovals.map((ap) => {
+                const actualDigest = computeDigest(ap.current_content);
+                const digestMatch = actualDigest === ap.target_digest_sha256;
+                const ttlSec = Math.max(0, Math.floor((ap.expires_at_ms - nowTick) / 1000));
+
+                return (
+                  <div key={ap.approval_id} className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-mono text-xs">
+                        <span className="font-bold text-slate-100">{ap.approval_id}</span>{" "}
+                        <span className="text-slate-400">· run={ap.run_id} · tenant={ap.tenant_id}</span>
+                      </div>
+                      <div className="flex items-center gap-2 font-mono text-xs">
+                        <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700">
+                          TTL {Math.floor(ttlSec / 60)}m {String(ttlSec % 60).padStart(2, "0")}s
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500/40">
+                          {ap.status}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs font-mono">
+                      <div className="rounded-lg bg-slate-950 border border-slate-800 p-2.5">
+                        <div className="text-slate-400">target_digest_sha256 (pinned)</div>
+                        <div className="text-slate-200 break-all mt-0.5">{ap.target_digest_sha256}</div>
+                      </div>
+                      <div
+                        className={`rounded-lg border p-2.5 ${
+                          digestMatch
+                            ? "bg-emerald-950/30 border-emerald-500/30"
+                            : "bg-rose-950/40 border-rose-500/50"
+                        }`}
+                      >
+                        <div className="text-slate-400">live_digest_sha256 (recomputed)</div>
+                        <div className="text-slate-100 break-all mt-0.5">{actualDigest}</div>
+                      </div>
+                    </div>
+
+                    <pre className="text-[11px] font-mono bg-slate-950 border border-slate-800 rounded-lg p-3 overflow-x-auto text-slate-300">
+                      {ap.current_content}
+                    </pre>
+
+                    {ap.last_error && (
+                      <div className="text-xs font-mono text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-lg px-3 py-2">
+                        {ap.last_error}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSimulateTamper(ap.approval_id)}
+                        className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs font-semibold text-slate-950"
+                      >
+                        {t.tamper}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRestoreDigest(ap.approval_id)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:bg-slate-700 text-xs font-medium"
+                      >
+                        {t.restore}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={ap.status === "consumed" || ap.status === "rejected"}
+                        onClick={() => handleDecideApproval(ap.approval_id, "approve")}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold text-white"
+                      >
+                        {t.approve}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={ap.status === "consumed" || ap.status === "rejected"}
+                        onClick={() => handleDecideApproval(ap.approval_id, "reject")}
+                        className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 disabled:opacity-40 text-xs font-semibold text-white"
+                      >
+                        {t.reject}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </section>
+          )}
+
+          {tab === "traces" && (
+            <section className="space-y-4">
+              {/* Dual-Ledger FinOps */}
+              <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold">FinOps Dual Ledger & Hard-Stop Controls</h2>
+                    <p className="text-xs text-slate-400">
+                      estimated_cost_usd (live gating) vs. reconciled_cost_usd (billing variance)
+                    </p>
+                  </div>
+                  <label className="flex items-center gap-2 text-xs font-mono">
+                    <span className="text-slate-400">Cap USD:</span>
+                    <input
+                      type="number"
+                      step="0.001"
+                      value={budgetCapUsd}
+                      onChange={(e) => setBudgetCapUsd(Number(e.target.value) || 0.01)}
+                      className="w-24 rounded bg-slate-950 border border-slate-700 px-2 py-1"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {visibleCosts.map((c) => (
+                    <div key={c.run_id} className="rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs font-mono space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-slate-100">{c.run_id}</span>
+                        <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500/40">
+                          {c.reconciliation_status}
+                        </span>
+                      </div>
+                      <div className="text-slate-300">
+                        estimated=${c.estimated_cost_usd.toFixed(4)} · reconciled=
+                        {c.reconciled_cost_usd === null ? "null" : `$${c.reconciled_cost_usd.toFixed(4)}`}
+                      </div>
+                      <div className="text-slate-400">
+                        tokens={c.input_tokens + c.output_tokens} · retries={c.retries} · worker={c.worker_ms}ms
+                      </div>
+                      <div className="flex items-center justify-between pt-1">
+                        <span className={c.hard_stopped ? "text-rose-400 font-bold" : "text-emerald-400"}>
+                          {c.hard_stopped ? "HARD_STOPPED" : "WITHIN_BUDGET"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleSimulateHardStop(c.run_id)}
+                          className="px-2.5 py-1 rounded bg-rose-900/70 border border-rose-500/40 text-rose-200 hover:bg-rose-800"
+                        >
+                          Simulate Hard-Stop
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Trace Filter & Redacted Audit Log */}
+              <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <input
+                    placeholder="Filter by correlation_id (e.g. corr_...)"
+                    value={correlationFilter}
+                    onChange={(e) => {
+                      setCorrelationFilter(e.target.value);
+                      setProofs((p) => ({ ...p, traces_finops_checked: true }));
+                    }}
+                    className="w-full sm:w-80 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs font-mono"
+                  />
+                  <span className="text-[11px] font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-500/30 px-2.5 py-1 rounded">
+                    Redaction active: no raw CoT · no secrets
+                  </span>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs font-mono border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-800 text-slate-400">
+                        <th className="py-2 pr-3">correlation_id</th>
+                        <th className="py-2 pr-3">4 Identities (actor/agent/rt/conn)</th>
+                        <th className="py-2 pr-3">verdict</th>
+                        <th className="py-2">reason_code</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredEvents.map((ev, idx) => (
+                        <tr key={`${ev.run_id}-${ev.seq}-${idx}`} className="border-b border-slate-800/60">
+                          <td className="py-2 pr-3 text-slate-300">{ev.correlation_id}</td>
+                          <td className="py-2 pr-3 text-slate-400">
+                            {ev.actor_user} / {ev.agent_id} / {ev.runtime_id} / {ev.connector_id}
+                          </td>
+                          <td className="py-2 pr-3">
+                            <span
+                              className={`px-1.5 py-0.5 rounded ${
+                                ev.verdict === "DENY"
+                                  ? "bg-rose-950 text-rose-300"
+                                  : ev.verdict === "REQUIRE_HITL"
+                                  ? "bg-amber-950 text-amber-300"
+                                  : "bg-emerald-950 text-emerald-300"
+                              }`}
+                            >
+                              {ev.verdict}
+                            </span>
+                          </td>
+                          <td className="py-2 text-slate-200">{ev.reason_code}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+          )}
+        </main>
+
+        {/* Readiness Checklist Drawer */}
+        {drawerOpen && (
+          <aside className="lg:col-span-4 rounded-xl border border-slate-800 bg-slate-900/80 p-4 space-y-3 h-fit">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">{t.checklist}</h3>
+              <span className="text-xs font-mono text-indigo-300">{completedProofCount}/5 verified</span>
+            </div>
+            <ul className="space-y-2 text-xs">
+              {[
+                { key: "rbac_checked", label: "1. RBAC & Multi-Tenant (403 /admin + isolation)" },
+                { key: "async_snapshot_checked", label: "2. 202 Accepted + frozen RunSnapshot + SSE" },
+                { key: "guardrail_deny_checked", label: "3. qa-agent read_only DENY outside prompt" },
+                { key: "hitl_toctou_checked", label: "4. HITL SHA-256 anti-TOCTOU (409 mismatch)" },
+                { key: "traces_finops_checked", label: "5. /traces (no CoT) + FinOps dual ledger" },
+              ].map((item) => {
+                const ok = proofs[item.key];
+                return (
+                  <li
+                    key={item.key}
+                    className={`rounded-lg border p-2.5 flex items-center justify-between gap-2 ${
+                      ok ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-200" : "border-slate-800 bg-slate-950 text-slate-400"
+                    }`}
+                  >
+                    <span>{item.label}</span>
+                    <span className="font-mono text-[11px]">{ok ? "PASS" : "TODO"}</span>
+                  </li>
+                );
+              })}
+            </ul>
+            <div className="rounded-lg border border-slate-800 bg-slate-950 p-3 text-[11px] text-slate-400 space-y-1">
+              <div className="font-semibold text-slate-200">V1 Hardening Boundaries</div>
+              <div>• OIDC SSO · PostgreSQL RLS · Credential Broker</div>
+              <div>• Automated supplier invoice reconciliation</div>
+            </div>
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+}
