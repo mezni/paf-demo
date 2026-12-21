@@ -184,7 +184,12 @@ flowchart TB
 
 ---
 
-## 6. Rôle des composants
+## 6. Vue d'ensemble Système d'Information & Sécurité
+
+
+*Note : cette vue élargit le modèle en incluant le système d'information enterprise (IAM, Git, ITSM, SIEM) et la couche d'intégration de sécurité (Edge) qui relie le système externe à la plateforme fédérée, garantissant que tout le flux respecte les politiques ACL et de gouvernance.*
+
+## 7. Rôle des composants
 
 | Composant | Responsabilité | Isolation / Sécurité |
 |-----------|---------------|----------------------|
@@ -194,16 +199,7 @@ flowchart TB
 | qa-reviewer | Vérifie la syntaxe, les routes et les risques (ex. XSS) | Accès en lecture seule |
 
 ---
-
-| Composant | Responsabilité | Isolation / Sécurité |
-|-----------|---------------|----------------------|
-| Gateway / Orchestrateur | Authentification, routage, flux temps réel (SSE/WS), anti-boucle (max_hops) | Force tenant_id et session_id côté serveur |
-| Catalogue Admin | Liste des agents actifs, versions et droits d'accès | Non modifiable depuis le chat |
-| dev-migrator | Analyse le HTML source et génère main.py + templates/index.html | Écriture limitée au workspace de la session |
-| qa-reviewer | Vérifie la syntaxe, les routes et les risques (ex. XSS) | Accès en lecture seule |
-
----
-## 6. Runtime : où tournent les agents ?
+## 8. Runtime : où tournent les agents ?
 
 **Demo V1 (Docker Compose)** : chaque agent s'exécute dans son propre conteneur isolé avec limites CPU/RAM, timeouts et réseau interne dédié.
 
@@ -212,7 +208,7 @@ Agnostique au framework : un agent peut utiliser LangGraph, un autre du FastAPI 
 Code généré sécurisé : le conteneur d'agent écrit les fichiers, mais n'exécute jamais le code produit par l'utilisateur dans son propre environnement.
 
 ---
-## 7. Déroulement de la démonstration (en direct)
+## 9. Déroulement de la démonstration (en direct)
 
 Authentification : Alice (equipe-a) et Bob (equipe-b) ouvrent chacun leur session de chat.
 
@@ -226,7 +222,7 @@ Preuves affichées :
 - Validation possible avant livraison (ou export de diff).
 
 ---
-## 8. Feuille de route
+## 10. Feuille de route
 
 | Phase | Description |
 |-------|-------------|
@@ -235,7 +231,7 @@ Preuves affichées :
 | **Phase 3 — Production** | Kubernetes, runners éphémères pour exécuter les tests (pytest), observabilité avancée et gestion des coûts par tenant.
 
 ---
-## 9. Prochaines étapes
+## 11. Prochaines étapes
 
 - Valider le scénario de démo (todo-html → FastAPI + HTML).
 - Confirmer les contraintes d'hébergement et d'authentification cible (jeton démo vs OIDC/Keycloak).
