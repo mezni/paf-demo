@@ -136,7 +136,64 @@ flowchart TB
 
 ---
 
-## 5. Rôle des composants
+## 5. Vue d'ensemble détaillée en couches
+
+```mermaid
+flowchart TB
+    subgraph Client["Couche Présentation (Multi-utilisateurs)"]
+        ADM_UI["Console Admin\n(Design / Catalogue)"]
+        CHAT_UI["UI Chat Temps Réel\n(Alice / Bob — SSE/WS)"]
+    end
+
+    subgraph AppCore["Couche Applicative (Gateway / Orchestrateur)"]
+        AUTH["Auth & Identity Middleware\n(JWT/Token -> tenant_id, user_id)"]
+        CHAT_API["Chat & Session Service\n(historique, HITL, idempotence)"]
+        ORCH["Orchestrateur léger\n(chaînage, max_hops, timeouts)"]
+        CAT_API["Catalog / Registry Service\n(versions, scopes, ACL)"]
+    end
+
+    subgraph AgentsApp["Couche Agents Fédérés (Conteneurs stateless)"]
+        DEV["dev-agent\n(/manifest, /invoke)\nHTML -> FastAPI/Jinja2"]
+        QA["qa-agent\n(/manifest, /invoke)\nLecture seule, AST, XSS"]
+        PKG["packager-agent (opt.)\n(diff / archive par session)"]
+    end
+
+    subgraph DataApp["Couche Données & Isolation"]
+        PG[("PostgreSQL\n(catalog, sessions, audit)")]
+        RD[("Redis\n(rate limit, locks, SSE bus)")]
+        WS[("Workspaces\n/workspaces/tenant/session")]
+    end
+
+    ADM_UI --> CAT_API
+    CHAT_UI --> AUTH --> CHAT_API --> ORCH
+    ORCH -.->|"Lit config figée"| CAT_API
+    ORCH -->|"POST /invoke"| DEV
+    ORCH -->|"POST /invoke (RO)"| QA
+    ORCH -.->|"Optionnel"| PKG
+
+    DEV --> WS
+    QA -.-> WS
+    PKG -.-> WS
+
+    CHAT_API <--> PG
+    CAT_API <--> PG
+    ORCH <--> RD
+```
+
+*Note : vue en couches complémentaire montrant le flux complet des requêtes de l'interface utilisateur jusqu'au stockage de données, en passant par l'authentification, l'orchestration et les agents isolés.*
+
+---
+
+## 6. Rôle des composants
+
+| Composant | Responsabilité | Isolation / Sécurité |
+|-----------|---------------|----------------------|
+| Gateway / Orchestrateur | Authentification, routage, flux temps réel (SSE/WS), anti-boucle (max_hops) | Force tenant_id et session_id côté serveur |
+| Catalogue Admin | Liste des agents actifs, versions et droits d'accès | Non modifiable depuis le chat |
+| dev-migrator | Analyse le HTML source et génère main.py + templates/index.html | Écriture limitée au workspace de la session |
+| qa-reviewer | Vérifie la syntaxe, les routes et les risques (ex. XSS) | Accès en lecture seule |
+
+---
 
 | Composant | Responsabilité | Isolation / Sécurité |
 |-----------|---------------|----------------------|
